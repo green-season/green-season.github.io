@@ -1,0 +1,56 @@
+name: Import verified site (one time)
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  import:
+    if: github.repository == 'green-season/green-season.github.io' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch and verify exact published assets
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          cd "$tmp"
+          cat > SHA256SUMS <<'SUMS'
+          fb953cb6afd9b07a63932964235921a375b1874a0e05dd0580fa7cf5f2850c80  app.js
+          2c986298801e864ca4193cdb512e4e6da7c1e40f55b57898766753110eba2419  articles-retired.js
+          f5f9deda9e2d14bbe20aeb53b7f59b836c94698dc9f3c0d0ac8dc219103fa5eb  articles.js
+          13589cd3401e096949e112e859c6ce61b5dad2a03c124386610cc5e3b5cedd74  feedback.js
+          9369b1d67111be546a87a0558a329531d75f0db55e228b6d0017d8e0f137f802  garden-tools.js
+          a7ced6ea6728424efc5d2a8a9a93ef7e57d675ef4e5267b321916b5e74aaa1d9  garden.js
+          cc5d12534047605c1a651caea0e60892512d3ba401f703f6a3ba28affb78bb59  garden.svg
+          469ba0280a68f63ffaf835b3a5043750fee6af009ded9f6868b017638660ae22  hacks.js
+          d2daf5dc3f258a7b15a8cde078e081edf56daaad3950b9d084a33ecc5e6004f8  icon.svg
+          1fa485d09d2dbf644ae0d521b45c632a9555e81383c448359848ad071af38915  index.html
+          8dab61d138e4c1fb6b7e7b9c4508079e26116ad60ea860258f384ae1eaf35cae  motion.js
+          9cfcf583c25f6b283767f06f74ec770377cee52b3d67a9dda871051a18f0fa61  plantings.js
+          267d4a7b7751c0e3e751150f758918809f2348967b98364fe49f57a1a55a092d  plants.js
+          f8adbe3dfb9c68f7eb81349f620f9d3441ee789493026cafdaa6e887891b0fa0  problems-ui.js
+          68918bf58fc22795b3f413cca349f49260678ca1710b3efa9823f099eb2a75c9  problems.js
+          7cdb4f496293bbbd322a390416ef9894e3f8c5ebf0f6c4c548e4ca2a54bccf5c  style.css
+          SUMS
+          while read -r hash file; do
+            test ! -e "$GITHUB_WORKSPACE/$file" || { echo "Already seeded: $file"; exit 1; }
+            curl --fail --silent --show-error --retry 2 --connect-timeout 20 --max-time 120 --proto '=https' --max-filesize 10485760 --output "$file" "https://zeleny-sezon.cheerfulboar64.chatgpt.site/$file"
+          done < SHA256SUMS
+          python3 - <<'PY'
+          import pathlib,re
+          p=pathlib.Path('index.html')
+          y=p.read_bytes()
+          y,n=re.subn(rb'<script>\(function\(\)\{function c\(\)\{var b=a\.contentDocument.*?\}\)\(\);</script>(?=</body>)',b'',y,flags=re.S)
+          p.write_bytes(y)
+          PY
+          sha256sum --strict -c SHA256SUMS
+          while read -r hash file; do
+            cp "$file" "$GITHUB_WORKSPACE/$file"
+          done < SHA256SUMS
+          cd "$GITHUB_WORKSPACE"
+          git add -- app.js articles.js articles-retired.js feedback.js garden-tools.js garden.js garden.svg hacks.js icon.svg index.html motion.js plantings.js plants.js problems-ui.js problems.js style.css
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Import verified Green Season v12 static website'
+          git push origin HEAD:main

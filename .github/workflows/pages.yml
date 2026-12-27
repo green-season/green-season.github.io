@@ -1,0 +1,121 @@
+name: Publish Green Season
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 7,13,19 * * *'
+permissions:
+  contents: read
+concurrency:
+  group: green-season-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/configure-pages@v5
+      - name: Copy public website files
+        run: |
+          set -euo pipefail
+          mkdir _site
+          cp index.html style.css app.js plants.js garden-tools.js garden.js garden.svg icon.svg hacks.js motion.js plantings.js problems-ui.js problems.js articles.js articles-retired.js feedback.js _site/
+          touch _site/.nojekyll
+      - name: Download and validate article updates
+        env:
+          SOURCE_ORIGIN: https://zeleny-sezon.cheerfulboar64.chatgpt.site
+        run: |
+          set -euo pipefail
+          tempdir=$(mktemp -d)
+          trap 'rm -rf "$tempdir"' EXIT
+          for file in articles.js articles-retired.js feedback.js; do
+            curl --fail --show-error --silent --retry 3 --connect-timeout 20 --max-time 120 \
+              --proto '=https' --max-filesize 10485760 \
+              --output "$tempdir/$file" "$SOURCE_ORIGIN/$file"
+          done
+          python3 - "$tempdir" <<'PY'
+          import json, pathlib, re, sys
+          from urllib.parse import urlparse
+          seed = pathlib.Path('.')
+          downloaded = pathlib.Path(sys.argv[1])
+          specs = [('articles.js', 'ARTICLES'), ('articles-retired.js', 'RETIRED_ARTICLES')]
+
+          def valid_str(v):
+              return isinstance(v, str) and bool(v.strip())
+
+          def load(folder, file, variable):
+              raw = (folder / file).read_text(encoding='utf-8-sig')
+              match = re.fullmatch(r'\s*const\s+' + variable + r'\s*=\s*(\[.*\])\s*;\s*', raw, re.S)
+              if not match:
+                  raise ValueError(f'{file}: invalid JavaScript wrapper')
+              rows = json.loads(match.group(1))
+              if not isinstance(rows, list):
+                  raise ValueError(f'{file}: expected JSON array')
+              ids = set()
+              for row in rows:
+                  if not isinstance(row, dict):
+                      raise ValueError(f'{file}: expected article object')
+                  if any(not valid_str(row.get(k)) for k in ('id', 'tag', 'art', 'read', 'date', 'title', 'intro')):
+                      raise ValueError(f'{file}: missing article fields')
+                  if not re.fullmatch(r'[a-z0-9][a-z0-9_-]*', row['id']):
+                      raise ValueError(f'{file}: invalid ID {row["id"]!r}')
+                  if row['id'] in ids:
+                      raise ValueError(f'{file}: duplicate ID {row["id"]}')
+                  ids.add(row['id'])
+                  sections = row.get('sections')
+                  if not isinstance(sections, list) or not sections or any(
+                      not isinstance(s, list) or len(s) != 2 or not all(valid_str(v) for v in s) for s in sections
+                  ):
+                      raise ValueError(f'{file}: invalid article sections ({row["id"]})')
+                  source = row.get('source')
+                  if not isinstance(source, list) or len(source) != 2 or not all(valid_str(v) for v in source):
+                      raise ValueError(f'{file}: invalid source ({row["id"]})')
+                  url = urlparse(source[1])
+                  if url.scheme != 'https' or not url.netloc or url.username or url.password:
+                      raise ValueError(f'{file}: invalid source URL ({row["id"]})')
+              return rows, ids
+
+          def catalog(folder):
+              (active, active_ids), (retired, retired_ids) = [load(folder, *spec) for spec in specs]
+              overlap = active_ids & retired_ids
+              if overlap:
+                  raise ValueError(f'duplicate active and retired IDs: {sorted(overlap)}')
+              return active, retired, active_ids | retired_ids
+
+          seed_active, seed_retired, seed_ids = catalog(seed)
+          new_active, new_retired, new_ids = catalog(downloaded)
+          if not seed_active or len(new_active) != len(seed_active):
+              raise ValueError(f'active article count changed: expected {len(seed_active)}, got {len(new_active)}')
+          missing = seed_ids - new_ids
+          if missing:
+              raise ValueError(f'articles lost from baseline: {sorted(missing)}')
+          for file, _ in specs:
+              rows, _ = load(downloaded, file, dict(specs)[file])
+              pathlib.Path('_site', file).write_text('const ' + dict(specs)[file] + ' = ' + json.dumps(rows, ensure_ascii=False, indent=2) + ';\n', encoding='utf-8')
+          print(f'Validated {len(new_active)} active + {len(new_retired)} archived articles; no duplicate or lost baseline IDs.')
+          PY
+          node --check "$tempdir/feedback.js"
+          cp "$tempdir/feedback.js" _site/feedback.js
+      - name: Upload validated website
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy validated GitHub Pages artifact
+        id: deployment
+        uses: actions/deploy-pages@v4

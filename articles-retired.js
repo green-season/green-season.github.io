@@ -1,0 +1,1 @@
+const RETIRED_ARTICLES = [];
